@@ -804,8 +804,8 @@ class ICloudSyncEngine:
         return self.state.count_entries() > 0 and os.path.isdir(self.mirror.root)
 
     def initial_scan(self):
-        snapshot = self._crawl_remote_snapshot()
-        self._apply_remote_snapshot(snapshot)
+        snapshot, complete = self._crawl_remote_snapshot()
+        self._apply_remote_snapshot(snapshot, complete=complete)
 
     def _reconcile_persistent_cache(self):
         entries = self.state.list_entries()
@@ -934,6 +934,7 @@ class ICloudSyncEngine:
     def _crawl_remote_snapshot(self):
         self.logger.info("Starting remote metadata crawl")
         snapshot = {}
+        complete = True
         queue = deque()
         root = self.api.drive.root
         queue.append((root, "/"))
@@ -951,11 +952,14 @@ class ICloudSyncEngine:
                 children = future.result(timeout=FOLDER_TIMEOUT)
             except TimeoutError:
                 self.logger.warning(
-                    "Timed out enumerating %s after %ss — skipping folder", path, FOLDER_TIMEOUT
+                    "Timed out enumerating %s (limit %ss); stopping crawl", path, FOLDER_TIMEOUT
                 )
-                continue
+                # The single worker may still be blocked on this request.
+                complete = False
+                break
             except Exception as exc:
                 self.logger.error("Failed to enumerate %s: %s", path, exc)
+                complete = False
                 continue
 
             for child in children:
@@ -990,15 +994,17 @@ class ICloudSyncEngine:
                 )
                 last_progress_log = now
 
+        _crawl_executor.shutdown(wait=False, cancel_futures=True)
         self.logger.info(
-            "Remote metadata crawl complete: %s entries across %s folders in %.1fs",
+            "Remote metadata crawl %s: %s entries across %s folders in %.1fs",
+            "complete" if complete else "incomplete",
             len(snapshot),
             scanned_folders,
             time.time() - started_at,
         )
-        return snapshot
+        return snapshot, complete
 
-    def _apply_remote_snapshot(self, snapshot):
+    def _apply_remote_snapshot(self, snapshot, *, complete):
         remote_ids = set(snapshot.keys())
 
         for meta in snapshot.values():
@@ -1018,6 +1024,10 @@ class ICloudSyncEngine:
                 continue
 
             self._refresh_clean_entry(existing, meta)
+
+        if not complete:
+            self.logger.warning("Skipping remote deletions until a complete iCloud listing is available")
+            return
 
         for entry in self.state.list_entries():
             remote_id = entry["remote_drivewsid"]
@@ -1266,9 +1276,9 @@ class ICloudSyncEngine:
     def _run_remote_refresh(self, reason):
         try:
             self._log_sync("refresh-start", reason=reason)
-            snapshot = self._crawl_remote_snapshot()
-            self._apply_remote_snapshot(snapshot)
-            self._log_sync("refresh-complete", reason=reason)
+            snapshot, complete = self._crawl_remote_snapshot()
+            self._apply_remote_snapshot(snapshot, complete=complete)
+            self._log_sync("refresh-complete" if complete else "refresh-incomplete", reason=reason)
         except Exception as exc:
             self.logger.error("Remote refresh failed (%s): %s", reason, exc)
 
@@ -1547,6 +1557,10 @@ class ICloudFS(Fuse):
         self.mirror = None
         self.state = None
         self.sync_engine = None
+        self._retry_setup = False
+        self._stopping = threading.Event()
+        self.reconnect_delay = 5
+        self.reconnect_thread = None
 
     def _log_file_op(self, op, path=None, level=logging.INFO, **fields):
         payload = {}
@@ -1560,6 +1574,7 @@ class ICloudFS(Fuse):
         self.logger.log(level, "file-op %s", op)
 
     def shutdown(self):
+        self._stopping.set()
         if self.sync_engine is not None:
             self.sync_engine.shutdown()
 
@@ -1581,6 +1596,8 @@ class ICloudFS(Fuse):
         self.username = username
         self.password = password
         self.cache_dir = cache_dir
+        self.cookie_dir = cookie_dir
+        self._retry_setup = False
         os.makedirs(self.cache_dir, exist_ok=True)
         if cookie_dir:
             os.makedirs(cookie_dir, exist_ok=True)
@@ -1588,7 +1605,16 @@ class ICloudFS(Fuse):
         try:
             # Resolve Apple account partition (fixes 421 redirect for non-default shards)
             import requests as _req
-            _r = _req.post("https://setup.icloud.com/setup/ws/1/validate", json={})
+            try:
+                _r = _req.post("https://setup.icloud.com/setup/ws/1/validate",
+                               json={}, timeout=(5, 15))
+            except (_req.ConnectionError, _req.Timeout):
+                if require_session:
+                    raise
+                # Retry only this anonymous probe. Never loop on a rejected login or 2FA.
+                self._retry_setup = True
+                self.logger.warning("iCloud setup unreachable; will retry with cache read-only")
+                return
             _partition = _r.headers.get("x-apple-user-partition")
 
             self.api = PyiCloudService(username, password,
@@ -1649,8 +1675,8 @@ class ICloudFS(Fuse):
             self.api = None
 
     def _is_authenticated(self):
-        """Return True if a live iCloud session is available."""
-        return self.api is not None
+        """Only enable writes once the reconnected session and cache are ready."""
+        return self.api is not None and self.sync_engine is not None
 
     def init_local_cache(
         self,
@@ -1667,17 +1693,7 @@ class ICloudFS(Fuse):
         self.mirror = LocalMirror(cache_dir)
         state_path = os.path.join(cache_dir, "state.sqlite3")
         self.state = SyncState(state_path)
-        if not self._is_authenticated():
-            self.logger.warning(
-                "Skipping sync engine start — no iCloud session.  "
-                "FUSE will serve cached data read-only until re-authenticated."
-            )
-            return
-        self.sync_engine = ICloudSyncEngine(
-            self.api,
-            self.mirror,
-            self.state,
-            self.logger,
+        options = dict(
             warmup_mode=warmup_mode,
             conflict_mode=conflict_mode,
             upload_interval_seconds=upload_interval_seconds,
@@ -1687,7 +1703,29 @@ class ICloudFS(Fuse):
             exclude_paths=exclude_paths,
             auto_sync=auto_sync,
         )
-        self.sync_engine.start()
+        if self._retry_setup:
+            self.reconnect_thread = threading.Thread(
+                target=self._start_when_online, args=(options,), name="icloud-reconnect", daemon=True
+            )
+            self.reconnect_thread.start()
+        else:
+            self._start_when_online(options)
+
+    def _start_when_online(self, options):
+        delay = self.reconnect_delay
+        while self._retry_setup:
+            if self._stopping.wait(delay):
+                return
+            self.init_icloud(self.username, self.password, self.cache_dir, self.cookie_dir,
+                             require_session=False)
+            delay = min(60, delay * 2)
+        if self._stopping.is_set() or self.api is None:
+            return
+        engine = ICloudSyncEngine(self.api, self.mirror, self.state, self.logger, **options)
+        engine.start()
+        self.sync_engine = engine
+        if self._stopping.is_set():
+            engine.shutdown()
 
     def getattr(self, path):
         now = int(time.time())

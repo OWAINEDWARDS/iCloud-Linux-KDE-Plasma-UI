@@ -4,9 +4,10 @@ import shutil
 import sqlite3
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from driver import ICloudSyncEngine, LocalMirror, SyncState
+import requests
+from driver import ICloudFS, ICloudSyncEngine, LocalMirror, SyncState
 from pyicloud.exceptions import PyiCloudAPIResponseException, PyiCloudFailedLoginException
 
 
@@ -24,6 +25,7 @@ class DriverStateTests(unittest.TestCase):
         self.state = SyncState(os.path.join(self.root, "state.sqlite3"))
 
     def tearDown(self):
+        self.state.conn.close()
         shutil.rmtree(self.root)
 
     def test_mirror_read_write_truncate(self):
@@ -249,9 +251,65 @@ class DriverStateTests(unittest.TestCase):
         conn.close()
 
         migrated = SyncState(legacy_db)
+        self.addCleanup(migrated.conn.close)
         columns = migrated.conn.execute("PRAGMA table_info(entries)").fetchall()
 
         self.assertIn("remote_shareid", {column["name"] for column in columns})
+
+
+class OfflineStartupTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = temp.name
+        self.fs = ICloudFS()
+        self.fs.logger = Mock()
+        self.addCleanup(self.fs.shutdown)
+
+    def start(self):
+        self.fs.init_icloud("user", "dummy", self.root, require_session=False)
+        self.fs.init_local_cache(self.root, "lazy", "copy", 30, 300, 1, auto_sync=False)
+        self.addCleanup(self.fs.state.conn.close)
+
+    @patch("driver.PyiCloudService")
+    @patch("requests.post")
+    def test_delayed_network_starts_sync_without_remount(self, post, service):
+        post.side_effect = [requests.ConnectionError("DNS"), requests.Timeout(), Mock(headers={})]
+        api = service.return_value
+        api.requires_2fa = api.requires_2sa = False
+        api.drive.root.get_children.return_value = []
+        self.fs.reconnect_delay = 0.01
+        self.start()
+        self.fs.reconnect_thread.join(timeout=2)
+        self.assertTrue(self.fs._is_authenticated())
+        self.assertIsNotNone(self.fs.sync_engine)
+        self.assertEqual(self.fs.mkdir("/online", 0o700), 0)
+
+    @patch("driver.PyiCloudService")
+    @patch("requests.post", return_value=Mock(headers={}))
+    def test_rejected_login_stays_read_only(self, post, service):
+        service.return_value.authenticate.side_effect = PyiCloudFailedLoginException("rejected")
+        self.start()
+        self.assertFalse(self.fs._is_authenticated())
+        self.assertIsNone(self.fs.sync_engine)
+        self.assertLess(self.fs.mkdir("/offline", 0o700), 0)
+        self.assertIsNone(self.fs.reconnect_thread)
+
+    @patch("requests.post", side_effect=requests.ConnectionError("DNS"))
+    def test_offline_cache_can_be_read_during_backoff(self, post):
+        state = SyncState(os.path.join(self.root, "state.sqlite3"))
+        state.upsert_entry({"path": "/doc", "type": "file", "parent_path": "/",
+                            "hydrated": True, "size": 5})
+        state.conn.close()
+        mirror = LocalMirror(self.root)
+        mirror.create_file("/doc")
+        mirror.write("/doc", b"saved", 0)
+        self.start()
+        self.assertEqual(self.fs.read("/doc", 5, 0), b"saved")
+        self.assertLess(self.fs.write("/doc", b"wrong", 0), 0)
+        self.fs.shutdown()
+        self.fs.reconnect_thread.join(timeout=1)
+        self.assertFalse(self.fs.reconnect_thread.is_alive())
 
 
 class SyncEngineStartupTests(unittest.TestCase):
@@ -269,6 +327,7 @@ class SyncEngineStartupTests(unittest.TestCase):
         self.engine._reconcile_persistent_cache = Mock()
 
     def tearDown(self):
+        self.state.conn.close()
         shutil.rmtree(self.root)
 
     def test_start_uses_persistent_cache_without_initial_scan(self):
@@ -370,6 +429,42 @@ class SyncEngineStartupTests(unittest.TestCase):
         self.assertEqual(node.data["shareID"], shareid)
         self.assertEqual(node.data["size"], 5)
 
+    def test_folder_error_preserves_cache_until_complete_refresh(self):
+        folder = Mock()
+        folder.name = "docs"
+        folder.data = {"type": "FOLDER", "drivewsid": "folder-1"}
+        self.engine.api.drive.root.get_children.return_value = [folder]
+        folder.get_children.side_effect = [OSError("offline"), []]
+        self.mirror.create_file("/docs/note")
+        self.mirror.write("/docs/note", b"saved", 0)
+        self.state.upsert_entry({
+            "path": "/docs/note", "parent_path": "/docs", "type": "file",
+            "remote_drivewsid": "file-1", "hydrated": True, "size": 5,
+        })
+
+        self.engine._run_remote_refresh("startup")
+
+        self.assertIsNotNone(self.state.get_entry("/docs"))
+        self.assertIsNotNone(self.state.get_entry("/docs/note"))
+        self.assertEqual(self.mirror.read("/docs/note", 5, 0), b"saved")
+        self.engine._run_remote_refresh("scheduled")
+        self.assertIsNone(self.state.get_entry("/docs/note"))
+        self.assertFalse(self.mirror.exists("/docs/note"))
+
+    def test_root_timeout_does_not_clear_remote_identity_or_remove_cache(self):
+        self.engine.api.drive.root.get_children.side_effect = TimeoutError()
+        for name, dirty in (("saved", False), ("changed", True)):
+            self.mirror.create_file("/" + name)
+            self.state.upsert_entry({
+                "path": "/" + name, "parent_path": "/", "type": "file",
+                "remote_drivewsid": name, "hydrated": True, "dirty": dirty,
+            })
+
+        self.engine._run_remote_refresh("startup")
+
+        self.assertTrue(self.mirror.exists("/saved"))
+        self.assertEqual(self.state.get_entry("/changed")["remote_drivewsid"], "changed")
+
     def test_crawl_descends_into_app_library_nodes(self):
         note = Mock()
         note.name = "vault.md"
@@ -397,8 +492,9 @@ class SyncEngineStartupTests(unittest.TestCase):
         root.get_children.return_value = [obsidian]
         self.engine.api.drive.root = root
 
-        snapshot = self.engine._crawl_remote_snapshot()
+        snapshot, complete = self.engine._crawl_remote_snapshot()
 
+        self.assertTrue(complete)
         self.assertIn("folder-1", snapshot)
         self.assertIn("file-1", snapshot)
         self.assertEqual(snapshot["folder-1"]["path"], "/Obsidian")
