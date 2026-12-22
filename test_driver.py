@@ -429,6 +429,41 @@ class SyncEngineStartupTests(unittest.TestCase):
         self.assertEqual(node.data["shareID"], shareid)
         self.assertEqual(node.data["size"], 5)
 
+    def test_upload_during_scan_is_not_treated_as_remote_deletion(self):
+        def scan(force):
+            self.mirror.write("/new.py", b"saved", 0)
+            self.state.upsert_entry({
+                "path": "/new.py", "parent_path": "/", "type": "file",
+                "dirty": True, "hydrated": True, "size": 5,
+            })
+            self.state.mark_clean("/new.py", {"remote_drivewsid": "new"})
+            return []
+
+        self.engine.api.drive.root.get_children.side_effect = scan
+        self.engine._run_remote_refresh("startup")
+        self.assertTrue(self.mirror.exists("/new.py"))
+        self.assertEqual(self.state.get_entry("/new.py")["remote_drivewsid"], "new")
+        self.assertEqual(self.mirror.read("/new.py", 5, 0), b"saved")
+
+    def test_old_remote_id_cannot_overwrite_file_replaced_during_scan(self):
+        self.mirror.write("/edit.py", b"saved", 0)
+        self.state.upsert_entry({
+            "path": "/edit.py", "parent_path": "/", "type": "file",
+            "remote_drivewsid": "old", "hydrated": True, "size": 5,
+        })
+
+        def scan(force):
+            self.state.mark_clean("/edit.py", {"remote_drivewsid": "replacement"})
+            stale = Mock()
+            stale.name = "edit.py"
+            stale.data = {"type": "FILE", "drivewsid": "old", "size": 0}
+            return [stale]
+
+        self.engine.api.drive.root.get_children.side_effect = scan
+        self.engine._run_remote_refresh("scheduled")
+        self.assertEqual(self.state.get_entry("/edit.py")["remote_drivewsid"], "replacement")
+        self.assertEqual(self.mirror.read("/edit.py", 5, 0), b"saved")
+
     def test_folder_error_preserves_cache_until_complete_refresh(self):
         folder = Mock()
         folder.name = "docs"
