@@ -746,6 +746,8 @@ class ICloudSyncEngine:
         self.is_shutdown = False
         # PyiCloud downloads appear sensitive to concurrent use of one session.
         self.download_semaphore = threading.Semaphore(1)
+        # Uploads may run during a long crawl, but not during reconciliation.
+        self.reconcile_lock = threading.Lock()
 
     def _log_sync(self, event, level=logging.INFO, **fields):
         details = " ".join(f"{key}={value!r}" for key, value in fields.items() if value is not None)
@@ -804,8 +806,39 @@ class ICloudSyncEngine:
         return self.state.count_entries() > 0 and os.path.isdir(self.mirror.root)
 
     def initial_scan(self):
+        self._scan_and_apply()
+
+    def _sync_versions(self):
+        return {
+            entry["path"]: (entry["remote_drivewsid"], entry["remote_etag"],
+                            entry["last_synced_at"], entry["dirty"], entry["tombstone"])
+            for entry in self.state.list_entries()
+        }
+
+    def _scan_and_apply(self):
+        before = self._sync_versions()
         snapshot, complete = self._crawl_remote_snapshot()
-        self._apply_remote_snapshot(snapshot, complete=complete)
+        with self.reconcile_lock:
+            if self.stop_event.is_set():
+                return False
+            after = self._sync_versions()
+            # A folder may have been listed before a new upload or a rename.
+            # Defer both identities of changed paths until the next scan.
+            changed = {p for p in before.keys() | after.keys() if before.get(p) != after.get(p)}
+            protected_ids = {versions[p][0] for versions in (before, after) for p in changed
+                             if p in versions and versions[p][0]}
+            if changed:
+                self.logger.info("Preserving %d paths changed during remote scan", len(changed))
+                snapshot = {key: meta for key, meta in snapshot.items()
+                            if key not in protected_ids and meta["path"] not in changed}
+            protected = changed.copy()
+            for path in changed:
+                parent = os.path.dirname(path)
+                while parent and parent != "/":
+                    protected.add(parent)
+                    parent = os.path.dirname(parent)
+            self._apply_remote_snapshot(snapshot, complete=complete, protected=protected)
+            return complete
 
     def _reconcile_persistent_cache(self):
         entries = self.state.list_entries()
@@ -945,6 +978,9 @@ class ICloudSyncEngine:
         FOLDER_TIMEOUT = 60  # seconds per folder before giving up
 
         while queue:
+            if self.stop_event.is_set():
+                complete = False
+                break
             node, path = queue.popleft()
             scanned_folders += 1
             try:
@@ -1004,7 +1040,7 @@ class ICloudSyncEngine:
         )
         return snapshot, complete
 
-    def _apply_remote_snapshot(self, snapshot, *, complete):
+    def _apply_remote_snapshot(self, snapshot, *, complete, protected=frozenset()):
         remote_ids = set(snapshot.keys())
 
         for meta in snapshot.values():
@@ -1031,7 +1067,7 @@ class ICloudSyncEngine:
 
         for entry in self.state.list_entries():
             remote_id = entry["remote_drivewsid"]
-            if not remote_id or remote_id in remote_ids:
+            if not remote_id or remote_id in remote_ids or entry["path"] in protected:
                 continue
             if entry["dirty"]:
                 self.logger.warning("Remote deleted dirty path %s; keeping local copy for upload", entry["path"])
@@ -1276,8 +1312,7 @@ class ICloudSyncEngine:
     def _run_remote_refresh(self, reason):
         try:
             self._log_sync("refresh-start", reason=reason)
-            snapshot, complete = self._crawl_remote_snapshot()
-            self._apply_remote_snapshot(snapshot, complete=complete)
+            complete = self._scan_and_apply()
             self._log_sync("refresh-complete" if complete else "refresh-incomplete", reason=reason)
         except Exception as exc:
             self.logger.error("Remote refresh failed (%s): %s", reason, exc)
@@ -1295,6 +1330,10 @@ class ICloudSyncEngine:
             self._run_remote_refresh("manual" if manual else "scheduled")
 
     def sync_dirty_entries(self):
+        with self.reconcile_lock:
+            self._sync_dirty_entries_locked()
+
+    def _sync_dirty_entries_locked(self):
         dirty_entries = self.state.list_dirty_entries()
         if not dirty_entries:
             return
